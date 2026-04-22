@@ -1,0 +1,15 @@
+[package]
+name = "pic-ops"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+clap = { version = "4.4", features = ["derive"] }
+image = "0.24"
+template-matching = { version = "0.2.0", features = ["image"] }
+rayon = "1.7"
+anyhow = "1.0"
+
+[[bin]]
+name = "pic-ops"
+path = "src/main.rs"
