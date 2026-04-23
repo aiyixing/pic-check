@@ -66,19 +66,19 @@ enum Commands {
         #[clap(short, long, value_enum, default_value_t = MatchAlgorithm::Ssd, help = "匹配算法")]
         algorithm: MatchAlgorithm,
     },
-    #[clap(about = "垂直拼接多张图片")]
+    #[clap(about = "垂直拼接多张图片（支持滚动截屏自动去重）")]
     Concat {
-        #[clap(help = "图片路径列表(用逗号分隔)", value_delimiter = ',')]
+        #[clap(help = "图片路径列表(用逗号分隔)")]
         images: Vec<PathBuf>,
         #[clap(short, long, help = "输出图片路径")]
         output: PathBuf,
-        #[clap(short, long, help = "检测并处理重叠部分")]
+        #[clap(short, long, default_value_t = true, help = "自动检测并处理重叠部分（默认启用）")]
         auto_overlap: bool,
-        #[clap(short, long, value_enum, default_value_t = OverlapMethod::Exact, help = "重叠检测方法")]
+        #[clap(short, long, value_enum, default_value_t = OverlapMethod::RowWise, help = "重叠检测方法（RowWise适合滚动截屏）")]
         method: OverlapMethod,
-        #[clap(long, default_value_t = 0.95, help = "重叠检测阈值 (0.0-1.0)")]
+        #[clap(long, default_value_t = 0.85, help = "重叠检测阈值 (0.0-1.0)，值越高越严格")]
         overlap_threshold: f64,
-        #[clap(long, default_value_t = 100, help = "最小检测重叠高度")]
+        #[clap(long, default_value_t = 15, help = "最小检测重叠高度（像素）")]
         min_overlap: u32,
     },
 }
