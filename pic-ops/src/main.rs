@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use image::{DynamicImage, GenericImageView, ImageBuffer, Rgba, Luma};
+use image::{DynamicImage, GenericImageView, ImageBuffer, Rgba};
 use template_matching::{find_extremes, match_template, MatchTemplateMethod};
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -767,19 +767,38 @@ fn cmd_concat(
     Ok(())
 }
 
-fn concat_simple(images: &[DynamicImage]) -> Result<DynamicImage> {
-    let max_width = images.iter().map(|img| img.width()).max().unwrap_or(0);
-    let total_height: u32 = images.iter().map(|img| img.height()).sum();
+fn normalize_images(images: &[DynamicImage]) -> Vec<DynamicImage> {
+    if images.is_empty() {
+        return Vec::new();
+    }
 
-    let mut result = ImageBuffer::new(max_width, total_height);
+    let min_width = images.iter().map(|img| img.width()).min().unwrap_or(0);
+
+    images.iter().map(|img| {
+        let (w, h) = img.dimensions();
+        if w == min_width {
+            img.clone()
+        } else {
+            img.crop_imm(0, 0, min_width, h)
+        }
+    }).collect()
+}
+
+fn concat_simple(images: &[DynamicImage]) -> Result<DynamicImage> {
+    let normalized = normalize_images(images);
+    
+    let width = normalized.first().map(|img| img.width()).unwrap_or(0);
+    let total_height: u32 = normalized.iter().map(|img| img.height()).sum();
+
+    let mut result = ImageBuffer::new(width, total_height);
     let mut current_y = 0u32;
 
-    for img in images {
-        let (width, height) = img.dimensions();
+    for img in &normalized {
+        let (img_width, height) = img.dimensions();
         let rgba_img = img.to_rgba8();
 
         for y in 0..height {
-            for x in 0..width {
+            for x in 0..img_width {
                 let pixel = rgba_img.get_pixel(x, y);
                 result.put_pixel(x, current_y + y, *pixel);
             }
@@ -792,9 +811,10 @@ fn concat_simple(images: &[DynamicImage]) -> Result<DynamicImage> {
 }
 
 fn detect_overlap_exact(img1: &DynamicImage, img2: &DynamicImage, min_overlap: u32) -> u32 {
-    let (width, height1) = img1.dimensions();
-    let (_, height2) = img2.dimensions();
+    let (width1, height1) = img1.dimensions();
+    let (width2, height2) = img2.dimensions();
 
+    let width = width1.min(width2);
     let max_possible_overlap = height1.min(height2);
 
     for overlap_height in (min_overlap..=max_possible_overlap).rev() {
@@ -815,9 +835,10 @@ fn detect_overlap_exact(img1: &DynamicImage, img2: &DynamicImage, min_overlap: u
 }
 
 fn detect_overlap_ssim(img1: &DynamicImage, img2: &DynamicImage, threshold: f64, min_overlap: u32) -> u32 {
-    let (width, height1) = img1.dimensions();
-    let (_, height2) = img2.dimensions();
+    let (width1, height1) = img1.dimensions();
+    let (width2, height2) = img2.dimensions();
 
+    let width = width1.min(width2);
     let gray1 = img1.to_luma8();
     let gray2 = img2.to_luma8();
 
@@ -877,9 +898,10 @@ fn detect_overlap_ssim(img1: &DynamicImage, img2: &DynamicImage, threshold: f64,
 }
 
 fn detect_overlap_histogram(img1: &DynamicImage, img2: &DynamicImage, threshold: f64, min_overlap: u32) -> u32 {
-    let (width, height1) = img1.dimensions();
-    let (_, height2) = img2.dimensions();
+    let (width1, height1) = img1.dimensions();
+    let (width2, height2) = img2.dimensions();
 
+    let width = width1.min(width2);
     let max_possible_overlap = height1.min(height2);
 
     for overlap_height in (min_overlap..=max_possible_overlap).rev() {
@@ -926,11 +948,16 @@ fn concat_with_overlap_detection(
         return Ok(DynamicImage::new_rgba8(0, 0));
     }
 
-    let mut incremental_parts = vec![images[0].clone()];
+    let normalized = normalize_images(images);
+    
+    let min_width = normalized.first().map(|img| img.width()).unwrap_or(0);
+    println!("  统一图片宽度: {}px", min_width);
 
-    for i in 1..images.len() {
-        let prev_img = &images[i - 1];
-        let curr_img = &images[i];
+    let mut incremental_parts = vec![normalized[0].clone()];
+
+    for i in 1..normalized.len() {
+        let prev_img = &normalized[i - 1];
+        let curr_img = &normalized[i];
 
         let overlap_height = match method {
             OverlapMethod::Exact => detect_overlap_exact(prev_img, curr_img, min_overlap),
