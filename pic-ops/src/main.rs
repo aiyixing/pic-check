@@ -5,6 +5,7 @@ use template_matching::{find_extremes, match_template, MatchTemplateMethod};
 use rayon::prelude::*;
 use std::path::PathBuf;
 use std::time::Instant;
+use std::fs;
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug)]
 enum DiffAlgorithm {
@@ -24,6 +25,7 @@ enum OverlapMethod {
     Exact,
     Ssim,
     Histogram,
+    RowWise,
 }
 
 #[derive(Parser)]
@@ -723,6 +725,15 @@ fn cmd_concat(
         anyhow::bail!("未提供图片路径");
     }
 
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            match fs::create_dir_all(parent) {
+                Ok(_) => {}
+                Err(e) => println!("  警告: 无法创建输出目录: {}", e),
+            }
+        }
+    }
+
     println!("正在拼接图片...");
     println!("  图片数量: {}", images.len());
     println!("  输出路径: {}", output.display());
@@ -758,11 +769,24 @@ fn cmd_concat(
         concat_simple(&loaded_images)?
     };
 
-    result_image.save(output).context("无法保存拼接结果")?;
+    let output_str = output.to_string_lossy().to_string();
+    let output_path = if output_str.contains('/') && !output_str.contains('\\') {
+        PathBuf::from(output_str.replace('/', "\\"))
+    } else {
+        output.clone()
+    };
+
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+
+    result_image.save(&output_path).context("无法保存拼接结果")?;
     let (w, h) = result_image.dimensions();
     println!("\n拼接完成!");
     println!("  输出尺寸: {}x{}", w, h);
-    println!("  输出: {}", output.display());
+    println!("  输出: {}", output_path.display());
 
     Ok(())
 }
@@ -963,6 +987,7 @@ fn concat_with_overlap_detection(
             OverlapMethod::Exact => detect_overlap_exact(prev_img, curr_img, min_overlap),
             OverlapMethod::Ssim => detect_overlap_ssim(prev_img, curr_img, threshold, min_overlap),
             OverlapMethod::Histogram => detect_overlap_histogram(prev_img, curr_img, threshold, min_overlap),
+            OverlapMethod::RowWise => detect_overlap_rowwise(prev_img, curr_img, threshold, min_overlap),
         };
 
         let (_, height) = curr_img.dimensions();
@@ -978,4 +1003,62 @@ fn concat_with_overlap_detection(
     }
 
     concat_simple(&incremental_parts)
+}
+
+fn detect_overlap_rowwise(img1: &DynamicImage, img2: &DynamicImage, threshold: f64, min_overlap: u32) -> u32 {
+    let (width1, height1) = img1.dimensions();
+    let (width2, height2) = img2.dimensions();
+
+    let width = width1.min(width2);
+    let max_possible_overlap = height1.min(height2);
+
+    if max_possible_overlap < min_overlap {
+        return 0;
+    }
+
+    let img1_rgba = img1.to_rgba8();
+    let img2_rgba = img2.to_rgba8();
+
+    let mut max_overlap = 0;
+    let mut current_streak = 0;
+
+    for offset in 1..=max_possible_overlap {
+        let img1_row = height1 - offset;
+        let img2_row = offset - 1;
+
+        let mut diff_pixels = 0;
+        for x in 0..width {
+            let p1 = img1_rgba.get_pixel(x, img1_row);
+            let p2 = img2_rgba.get_pixel(x, img2_row);
+
+            let diff_r = (p1[0] as i32 - p2[0] as i32).unsigned_abs();
+            let diff_g = (p1[1] as i32 - p2[1] as i32).unsigned_abs();
+            let diff_b = (p1[2] as i32 - p2[2] as i32).unsigned_abs();
+
+            let max_diff = diff_r.max(diff_g).max(diff_b);
+            if max_diff > 30 {
+                diff_pixels += 1;
+            }
+        }
+
+        let similarity = 1.0 - (diff_pixels as f64 / width as f64);
+
+        if similarity >= threshold {
+            current_streak += 1;
+            if current_streak >= min_overlap && current_streak > max_overlap {
+                max_overlap = current_streak;
+            }
+        } else {
+            if current_streak >= min_overlap && current_streak > max_overlap {
+                max_overlap = current_streak;
+            }
+            current_streak = 0;
+        }
+    }
+
+    if current_streak >= min_overlap && current_streak > max_overlap {
+        max_overlap = current_streak;
+    }
+
+    max_overlap
 }
