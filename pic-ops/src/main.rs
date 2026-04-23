@@ -18,6 +18,8 @@ enum DiffAlgorithm {
 enum MatchAlgorithm {
     Ssd,
     Sad,
+    RgbExact,
+    RgbTolerant,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug)]
@@ -635,27 +637,47 @@ fn cmd_find(
         anyhow::bail!("模板图片尺寸大于大图片，无法匹配");
     }
 
-    let img_gray = img.to_luma32f();
-    let tmpl_gray = tmpl.to_luma32f();
+    let img_rgba = img.to_rgba8();
+    let tmpl_rgba = tmpl.to_rgba8();
 
     println!("\n执行模板匹配...");
 
-    let method = match algorithm {
-        MatchAlgorithm::Ssd => MatchTemplateMethod::SumOfSquaredDifferences,
-        MatchAlgorithm::Sad => MatchTemplateMethod::SumOfAbsoluteDifferences,
+    let (best_x, best_y, best_score, is_similarity) = match algorithm {
+        MatchAlgorithm::Ssd | MatchAlgorithm::Sad => {
+            let method = match algorithm {
+                MatchAlgorithm::Ssd => MatchTemplateMethod::SumOfSquaredDifferences,
+                MatchAlgorithm::Sad => MatchTemplateMethod::SumOfAbsoluteDifferences,
+                _ => unreachable!(),
+            };
+
+            let img_gray = img.to_luma32f();
+            let tmpl_gray = tmpl.to_luma32f();
+            let result = match_template(&img_gray, &tmpl_gray, method);
+            let extremes = find_extremes(&result);
+            
+            let (best_x, best_y) = extremes.min_value_location;
+            let best_score = extremes.min_value;
+            println!("  注意: SSD/SAD算法值越小越好，得分为差异值");
+            (best_x, best_y, best_score, false)
+        }
+        MatchAlgorithm::RgbExact => {
+            find_template_rgb_exact(&img_rgba, &tmpl_rgba)
+        }
+        MatchAlgorithm::RgbTolerant => {
+            find_template_rgb_tolerant(&img_rgba, &tmpl_rgba, 30)
+        }
     };
-
-    let result = match_template(&img_gray, &tmpl_gray, method);
-    let extremes = find_extremes(&result);
-
-    let (best_x, best_y) = extremes.max_value_location;
-    let max_score = extremes.max_value;
 
     println!("\n匹配结果:");
     println!("  最佳匹配位置: ({}, {})", best_x, best_y);
-    println!("  匹配得分: {:.4}", max_score);
+    println!("  匹配得分: {:.4}", best_score);
+    println!("  匹配类型: {}", if is_similarity { "相似度(越高越好)" } else { "差异值(越低越好)" });
 
-    let threshold_met = max_score >= threshold;
+    let threshold_met = if is_similarity {
+        best_score >= threshold
+    } else {
+        best_score <= threshold
+    };
 
     if threshold_met {
         println!("  状态: 匹配成功!");
@@ -664,7 +686,7 @@ fn cmd_find(
     }
 
     if let Some(output_path) = output {
-        let mut result_img = img.to_rgba8();
+        let mut result_img = img_rgba.clone();
 
         draw_rectangle(&mut result_img, best_x, best_y, tmpl_w, tmpl_h, Rgba([255, 0, 0, 255]));
 
@@ -674,6 +696,100 @@ fn cmd_find(
     }
 
     Ok(())
+}
+
+fn find_template_rgb_exact(
+    img: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+    tmpl: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+) -> (u32, u32, f32, bool) {
+    let (img_w, img_h) = img.dimensions();
+    let (tmpl_w, tmpl_h) = tmpl.dimensions();
+
+    let mut best_x = 0;
+    let mut best_y = 0;
+    let mut best_score = u32::MAX;
+
+    for y in 0..=img_h - tmpl_h {
+        for x in 0..=img_w - tmpl_w {
+            let mut diff_count = 0u32;
+            
+            'template_loop: for ty in 0..tmpl_h {
+                for tx in 0..tmpl_w {
+                    let p1 = img.get_pixel(x + tx, y + ty);
+                    let p2 = tmpl.get_pixel(tx, ty);
+                    
+                    if p1 != p2 {
+                        diff_count += 1;
+                        if diff_count > best_score {
+                            break 'template_loop;
+                        }
+                    }
+                }
+            }
+            
+            if diff_count < best_score {
+                best_score = diff_count;
+                best_x = x;
+                best_y = y;
+                
+                if best_score == 0 {
+                    return (best_x, best_y, 1.0, true);
+                }
+            }
+        }
+    }
+
+    let total_pixels = (tmpl_w * tmpl_h) as f32;
+    let similarity = 1.0 - (best_score as f32 / total_pixels);
+    
+    (best_x, best_y, similarity, true)
+}
+
+fn find_template_rgb_tolerant(
+    img: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+    tmpl: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+    tolerance: u8,
+) -> (u32, u32, f32, bool) {
+    let (img_w, img_h) = img.dimensions();
+    let (tmpl_w, tmpl_h) = tmpl.dimensions();
+
+    let mut best_x = 0;
+    let mut best_y = 0;
+    let mut best_similarity = 0.0f32;
+
+    for y in 0..=img_h - tmpl_h {
+        for x in 0..=img_w - tmpl_w {
+            let mut total_diff = 0u32;
+            let pixel_count = (tmpl_w * tmpl_h) as u32;
+            
+            for ty in 0..tmpl_h {
+                for tx in 0..tmpl_w {
+                    let p1 = img.get_pixel(x + tx, y + ty);
+                    let p2 = tmpl.get_pixel(tx, ty);
+                    
+                    let diff_r = (p1[0] as i32 - p2[0] as i32).unsigned_abs() as u8;
+                    let diff_g = (p1[1] as i32 - p2[1] as i32).unsigned_abs() as u8;
+                    let diff_b = (p1[2] as i32 - p2[2] as i32).unsigned_abs() as u8;
+                    
+                    let max_diff = diff_r.max(diff_g).max(diff_b);
+                    
+                    if max_diff > tolerance {
+                        total_diff += 1;
+                    }
+                }
+            }
+            
+            let similarity = 1.0 - (total_diff as f32 / pixel_count as f32);
+            
+            if similarity > best_similarity {
+                best_similarity = similarity;
+                best_x = x;
+                best_y = y;
+            }
+        }
+    }
+
+    (best_x, best_y, best_similarity, true)
 }
 
 fn draw_rectangle(
